@@ -23,6 +23,21 @@ function findFile(files: FileItem[], path: string): FileItem | undefined {
   return undefined;
 }
 
+function collectFileContents(files: FileItem[]): Map<string, string> {
+  const result = new Map<string, string>();
+  const visit = (items: FileItem[]) => {
+    for (const item of items) {
+      if (item.type === 'file' && typeof item.content === 'string') {
+        result.set(item.path, item.content);
+      } else if (item.type === 'folder' && item.children) {
+        visit(item.children);
+      }
+    }
+  };
+  visit(files);
+  return result;
+}
+
 async function streamOutput(process: WebContainerProcess, appendOutput: (text: string) => void) {
   const reader = process.output.getReader();
   try {
@@ -42,6 +57,7 @@ export function PreviewFrame({ files, webContainer, bootError, readyToRun }: Pre
   const [error, setError] = useState('');
   const [output, setOutput] = useState('');
   const mountQueue = useRef<Promise<void>>(Promise.resolve());
+  const mountedFiles = useRef<Map<string, string> | null>(null);
   const startupPromise = useRef<Promise<void> | null>(null);
   const serverReady = useRef(false);
 
@@ -99,9 +115,32 @@ export function PreviewFrame({ files, webContainer, bootError, readyToRun }: Pre
       return;
     }
 
+    const nextFiles = collectFileContents(files);
     const mountOperation = mountQueue.current
       .catch(() => undefined)
-      .then(() => webContainer.mount(tree));
+      .then(async () => {
+        const previousFiles = mountedFiles.current;
+        if (!previousFiles) {
+          await webContainer.mount(tree);
+        } else {
+          for (const [filePath, content] of nextFiles) {
+            if (previousFiles.get(filePath) === content) continue;
+            const parentPath = filePath.slice(0, filePath.lastIndexOf('/'));
+            if (parentPath && parentPath !== '/') {
+              await webContainer.fs.mkdir(parentPath, { recursive: true });
+            }
+            await webContainer.fs.writeFile(filePath, content);
+          }
+
+          const removedPaths = [...previousFiles.keys()]
+            .filter(filePath => !nextFiles.has(filePath))
+            .sort((left, right) => right.length - left.length);
+          for (const filePath of removedPaths) {
+            await webContainer.fs.rm(filePath, { force: true });
+          }
+        }
+        mountedFiles.current = nextFiles;
+      });
     mountQueue.current = mountOperation;
 
     void mountOperation.then(() => {

@@ -9,7 +9,7 @@ export function Home() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (prompt.trim()) {
-      navigate('/builder', { state: { prompt } });
+      navigate('/builder', { state: { prompt, sessionId: `${Date.now()}-${Math.random().toString(36).slice(2)}` } });
     }
   };
 

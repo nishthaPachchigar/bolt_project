@@ -5,6 +5,7 @@ import { BASE_PROMPT, getSystemPrompt } from "./prompts";
 import cors from "cors";
 import {basePrompt as nodeBasePrompt} from "./defaults/node";
 import {basePrompt as reactBasePrompt} from "./defaults/react";
+import { generateContentWithFallback, GeminiContent } from "./gemini";
 
 // Always use this backend's .env, even when the parent process has an older
 // GEMINI_API_KEY set. Resolve relative to this file so start works from any cwd.
@@ -53,116 +54,9 @@ function isValidGeminiModel(model: string): boolean {
   );
 }
 
-/** Sends a request to the Gemini REST API with automatic retry and fallback. */
-async function generateContentWithFallback(
-  modelCycle: string[],
-  contents: string,
-  systemInstruction?: string
-): Promise<any> {
-  const uniqueModels = [...new Set(modelCycle.filter(Boolean))];
-  let lastError = "All Gemini model attempts failed";
-
-  for (const model of uniqueModels) {
-    console.info(`Trying Gemini model: ${model}`);
-
-    for (let attempt = 0; attempt <= geminiMaxRetries; attempt++) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
-      const body: any = {
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: contents }],
-          },
-        ],
-      };
-
-      if (systemInstruction) {
-        body.systemInstruction = {
-          parts: [{ text: systemInstruction }],
-        };
-      }
-
-      let response: Response;
-
-      try {
-        response = await fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": geminiApiKey as string,
-          } as unknown as Record<string, string>,
-          body: JSON.stringify(body),
-        });
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : "Network error";
-
-        if (attempt < geminiMaxRetries) {
-          const delay = geminiBaseBackoffMs * 2 ** attempt;
-          console.warn(`${model}: network error. Retrying in ${delay}ms`);
-          await new Promise(resolve => setTimeout(resolve, delay));
-          continue;
-        }
-
-        console.warn(`${model}: retries exhausted. Moving to next model.`);
-        break;
-      }
-
-      if (response.ok) {
-        const data = await response.json();
-
-        console.info(
-          `Gemini success: model=${model}, status=${response.status}, attempt=${attempt + 1}`
-        );
-
-        return data;
-      }
-
-      const responseText = await response.text();
-      let providerMessage = response.statusText;
-
-      try {
-        const parsed = JSON.parse(responseText);
-        providerMessage = parsed.error?.message || providerMessage;
-      } catch {}
-
-      lastError = `Gemini ${model}: HTTP ${response.status} - ${providerMessage}`;
-
-      if (response.status === 400 || response.status === 401 || response.status === 403) {
-        throw new Error(lastError);
-      }
-
-      const retryable = response.status === 429 || response.status >= 500;
-
-      if (!retryable) {
-        throw new Error(lastError);
-      }
-
-      if (attempt < geminiMaxRetries) {
-        const delay = geminiBaseBackoffMs * 2 ** attempt;
-
-        console.warn(
-          `${model}: HTTP ${response.status}. Retry ${attempt + 1}/${geminiMaxRetries} in ${delay}ms`
-        );
-
-        await new Promise(resolve => setTimeout(resolve, delay));
-        continue;
-      }
-
-      console.warn(
-        `${model}: retries exhausted after ${attempt + 1} attempts. Moving to next model.`
-      );
-
-      break;
-    }
-  }
-
-  throw new Error(`All configured Gemini models failed. Last error: ${lastError}`);
-}
-
 /** Generates content using the Gemini API with model fallback logic. */
 async function generateContent(
-  contents: string,
+  contents: GeminiContent,
   systemInstruction?: string
 ): Promise<any> {
   // Build the model cycle: primary first, then fallbacks
@@ -180,7 +74,11 @@ async function generateContent(
     `Gemini configured: primary="${geminiModel}", fallbacks=${geminiFallbackModelsStr || "none"}, maxRetries=${geminiMaxRetries}`
   );
 
-  return await generateContentWithFallback(modelCycle, contents, systemInstruction);
+  return await generateContentWithFallback(modelCycle, contents, systemInstruction, {
+    apiKey: geminiApiKey as string,
+    maxRetries: geminiMaxRetries,
+    baseBackoffMs: geminiBaseBackoffMs,
+  });
 }
 
 function sendGeminiError(res: express.Response, error: unknown) {
@@ -198,7 +96,7 @@ app.use(cors({
   origin: "http://localhost:5173"
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
 
 const asyncRoute = (handler: express.RequestHandler): express.RequestHandler =>
   (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
@@ -275,7 +173,7 @@ app.post("/chat", asyncRoute(async (req, res) => {
 
   // Build conversation history for the REST API
   // The Gemini REST API expects parts with role "user" or "model"
-  const history: { role: string; parts: { text: string }[] }[] = [];
+  const history: { role: "user" | "model"; parts: { text: string }[] }[] = [];
   for (const turn of turns) {
     history.push({
       role: turn.role,
@@ -285,7 +183,7 @@ app.post("/chat", asyncRoute(async (req, res) => {
 
   let result: any;
   try {
-    result = await generateContent(finalTurn.parts[0].text, getSystemPrompt());
+    result = await generateContent([...history, finalTurn], getSystemPrompt());
   } catch (error: any) {
     console.error("Gemini chat generation failed:", error.message);
     sendGeminiError(res, error);
@@ -297,7 +195,14 @@ app.post("/chat", asyncRoute(async (req, res) => {
     return;
   }
 
-  const answer = result.candidates[0].content?.parts?.[0]?.text || "";
+  const answer = (result.candidates[0].content?.parts || [])
+    .map((part: { text?: string }) => part.text || "")
+    .filter(Boolean)
+    .join("\n");
+  if (!answer.trim()) {
+    res.status(502).json({ message: "Gemini returned no text content" });
+    return;
+  }
   console.log("Chat response received", JSON.stringify({ model: geminiModel, responseCharacters: answer.length }));
 
   res.json({
